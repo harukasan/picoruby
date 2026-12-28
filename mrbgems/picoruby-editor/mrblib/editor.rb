@@ -218,18 +218,23 @@ module Editor
 
     def start
       refresh
+      buffer = @buffer
+      pending_escape = nil #: (String | Symbol)?
       while true
         begin
           line = STDIN.read_nonblock(255) # This size affects pasting text
         rescue Interrupt
-          @buffer.bottom
-          @buffer.tail
+          pending_escape = nil
+          buffer.bottom
+          buffer.tail
           puts "\n^C\e[0J"
           @prev_cursor_y = 0
-          @buffer.clear
+          buffer.clear
           history_head
           refresh
+          next
         rescue SignalException
+          pending_escape = nil
           line = "\x1a" # Ctrl-Z
         end
         unless line
@@ -244,47 +249,70 @@ module Editor
           break unless ch
           c = ch.getbyte(0) || 0
           line[0] = ''
+          if pending_escape
+            prefix = pending_escape
+            pending_escape = nil
+            if prefix == :esc
+              if ch == "["
+                pending_escape = ch
+                next
+              end
+            elsif 0x20 <= c && c <= 0x3f
+              # Our key bindings need at most one CSI parameter or intermediate
+              # byte. Consume longer sequences without growing the prefix.
+              pending_escape = prefix == "[" ? prefix + ch : :skip
+              next
+            elsif 0x40 <= c && c <= 0x7e # CSI final byte
+              next unless prefix.is_a?(String)
+              case prefix + ch
+              when "[A"
+                if @prev_cursor_y == 0
+                  load_history :up
+                else
+                  buffer.put :UP
+                end
+              when "[B"
+                if physical_line_count == @prev_cursor_y + 1
+                  load_history :down
+                else
+                  buffer.put :DOWN
+                end
+              when "[C"
+                buffer.put :RIGHT
+              when "[D"
+                buffer.put :LEFT
+              when "[3~"
+                buffer.delete
+              else
+                next
+              end
+              refresh
+              next
+            end
+            # Handle non-CSI input and bytes that interrupt a CSI normally.
+          end
           case c
           when 1 # Ctrl-A
-            @buffer.head
+            buffer.head
           when 5 # Ctrl-E
-            @buffer.tail
+            buffer.tail
           when 9
-            @buffer.put :TAB
+            buffer.put :TAB
           when 12 # Ctrl-L
             @height, @width = Editor.get_screen_size
             refresh
           when 27 # ESC
-            rest = line[0, 2]
-            line[0, 2] = ''
-            case rest
-            when "[A"
-              if @prev_cursor_y == 0
-                load_history :up
-              else
-                @buffer.put :UP
-              end
-            when "[B"
-              if physical_line_count == @prev_cursor_y + 1
-                load_history :down
-              else
-                @buffer.put :DOWN
-              end
-            when "[C"
-              @buffer.put :RIGHT
-            when "[D"
-              @buffer.put :LEFT
-            else
-              line = rest.to_s + line
-            end
+            # A lone ESC has no binding, so wait for more input without a timeout.
+            pending_escape = :esc
+            next
           when 8, 127 # 127 on UNIX
-            @buffer.put :BSPACE
+            buffer.put :BSPACE
           else
             if c >= 32
-              @buffer.put ch
+              buffer.put ch
             else
               @raw_takeover = false
-              yield self, @buffer, c
+              yield self, buffer, c
               if @raw_takeover
                 line = ''
                 refresh
